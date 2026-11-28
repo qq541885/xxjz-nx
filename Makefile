@@ -34,6 +34,7 @@ LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*
 # QuickJS is cross-compiled by CI and left in $(QUICKJS_DIR).
 # curl + mbedtls carry the Bilibili login and leaderboard traffic.
 LIBS	:= -lquickjs -lSDL2 -lEGL -lGLESv2 -lglapi -ldrm_nouveau \
+		   -lfreetype -lharfbuzz -lpng -lz -lbz2 -llzma \
 		   -lcurl -lmbedtls -lmbedx509 -lmbedcrypto \
 		   -lnx -lm
 

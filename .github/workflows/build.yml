@@ -28,7 +28,7 @@ jobs:
           PM="$(command -v pacman || command -v dkp-pacman || true)"
           if [ -z "$PM" ]; then echo "::error::pacman not found"; exit 1; fi
           "$PM" -Sy --noconfirm --needed 2>&1 | tail -3 || echo "::warning::sync failed"
-          for pkg in switch-sdl2 switch-libpng switch-freetype switch-zlib \
+          for pkg in switch-sdl2 switch-sdl2_ttf switch-libpng switch-freetype switch-zlib switch-harfbuzz switch-bzip2 switch-lzma \
                      switch-mesa switch-glad switch-libdrm_nouveau \
                      switch-curl switch-mbedtls; do
             if "$PM" -Q "$pkg" >/dev/null 2>&1; then echo "have $pkg"

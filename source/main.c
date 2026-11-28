@@ -1,211 +1,215 @@
-/* main.c -- 新宿决战 Switch 移植（阶段 1：引擎骨架）
+/* main.c -- 新宿决战 Switch 移植
  *
- * 目标架构：
- *   game.js (2 MB)  ─┐
- *   huaiyu-story.js ─┤→ QuickJS 解释执行
- *                    │      ↓ 调用 JS↔C 绑定
- *                    │   Canvas2D 实现（SDL2 软件渲染）
- *                    │   FakeDOM（148 个 UI id 全部桩化）
- *                    │   BiliJsBridge（auth.login / refreshUserInfo）
- *                    └→ SDL2 输出 + 手柄输入
- *
- * 本文件目前只验证最关键的前提：QuickJS 能在 Horizon 上初始化并跑脚本。
- * 通过之后才往上叠 canvas / DOM / 登录。
+ * 流程：
+ *   1. console 显示启动诊断（出问题能看见，不黑屏）
+ *   2. 拿系统字体（SharedFont）交给 canvas 的 FreeType
+ *   3. 建 SDL 窗口 + QuickJS 运行时
+ *   4. 注册 document / Canvas2D / localStorage / rAF
+ *   5. 从 SD 卡读 game.js 并执行
+ *   6. 主循环：跑定时器 → 推帧
  */
 
 #include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
 
 #include <switch.h>
+#include <SDL2/SDL.h>
 #include "quickjs.h"
 
-/* ------------------------------------------------------------------ */
-/* 屏幕输出                                                            */
-/* ------------------------------------------------------------------ */
+#include "canvas.h"
+#include "platform.h"
 
-static void show(const char *line) {
-  printf("%s\n", line);
+#define GAME_DIR   "sdmc:/switch/xxjz"
+#define GAME_JS    GAME_DIR "/game.js"
+#define STORY_JS   GAME_DIR "/huaiyu-story.js"
+
+static const int SCR_W = 1280;
+static const int SCR_H = 720;
+
+/* ------------------------------------------------------------------ */
+static void say(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vprintf(fmt, ap);
+  va_end(ap);
   consoleUpdate(NULL);
 }
 
-/* ------------------------------------------------------------------ */
-/* QuickJS 回调：把 console.log 接到屏幕上                              */
-/* ------------------------------------------------------------------ */
+/* 读整个文件到内存（末尾补 0） */
+static char *read_file(const char *path, size_t *out_len) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+  long sz = ftell(f);
+  if (sz <= 0) { fclose(f); return NULL; }
+  if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
 
-static JSValue js_print(JSContext *ctx, JSValueConst this_val,
-                        int argc, JSValueConst *argv) {
-  (void)this_val;
-  for (int i = 0; i < argc; i++) {
-    const char *s = JS_ToCString(ctx, argv[i]);
-    if (s) {
-      printf("%s%s", s, (i + 1 < argc) ? " " : "");
-      JS_FreeCString(ctx, s);
-    }
+  char *buf = (char *)malloc((size_t)sz + 1);
+  if (!buf) { fclose(f); return NULL; }
+  size_t got = fread(buf, 1, (size_t)sz, f);
+  fclose(f);
+  buf[got] = 0;
+  if (out_len) *out_len = got;
+  return buf;
+}
+
+/* 系统字体交给 canvas */
+static void load_system_font(void) {
+  const u32 types = BIT(PlSharedFontType_Standard) |
+                    BIT(PlSharedFontType_ChineseSimplified) |
+                    BIT((PlSharedFontType)2);
+  Result rc = plInitialize(types);
+  if (R_FAILED(rc)) {
+    say("plInitialize = 0x%08x\n", (unsigned)rc);
+    return;
   }
-  printf("\n");
+  PlFontData fd;
+  if (R_SUCCEEDED(plGetSharedFontByType(&fd, PlSharedFontType_ChineseSimplified)) ||
+      R_SUCCEEDED(plGetSharedFontByType(&fd, PlSharedFontType_Standard))) {
+    canvas_set_font_memory(fd.address, fd.size);
+    say("font: %u bytes\n", (unsigned)fd.size);
+  } else {
+    say("plGetSharedFontByType failed\n");
+  }
+}
+
+/* 把异常打到屏幕 */
+static void dump_exception(JSContext *ctx, const char *where) {
+  JSValue e = JS_GetException(ctx);
+  const char *s = JS_ToCString(ctx, e);
+  printf("\n[%s] %s\n", where, s ? s : "(null)");
+  if (s) JS_FreeCString(ctx, s);
+
+  /* stack 里通常带行号，对定位语法/运行时错误很关键 */
+  JSValue stack = JS_GetPropertyStr(ctx, e, "stack");
+  if (!JS_IsUndefined(stack)) {
+    const char *ss = JS_ToCString(ctx, stack);
+    if (ss) { printf("%s\n", ss); JS_FreeCString(ctx, ss); }
+  }
+  JS_FreeValue(ctx, stack);
+  JS_FreeValue(ctx, e);
   consoleUpdate(NULL);
-  return JS_UNDEFINED;
-}
-
-/* 最小全局对象：console.log / print */
-static void install_console(JSContext *ctx) {
-  JSValue global = JS_GetGlobalObject(ctx);
-
-  JSValue console = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, console, "log",
-                    JS_NewCFunction(ctx, js_print, "log", 1));
-  JS_SetPropertyStr(ctx, global, "console", console);
-
-  JS_SetPropertyStr(ctx, global, "print",
-                    JS_NewCFunction(ctx, js_print, "print", 1));
-
-  JS_FreeValue(ctx, global);
 }
 
 /* ------------------------------------------------------------------ */
-/* 自检脚本：验证 ES2018 语法、正则、JSON、TypedArray 都可用            */
-/* ------------------------------------------------------------------ */
-
-static const char *kSelfTest =
-  "var out = [];\n"
-  "out.push('ES2018 ok: ' + (typeof Symbol === 'function'));\n"
-  "out.push('let/const: ' + (() => { let a = 1; const b = 2; return a + b; })());\n"
-  "out.push('arrow: ' + ((x, y) => x * y)(6, 7));\n"
-  "out.push('template: ' + `v=${1 + 2}`);\n"
-  "out.push('spread: ' + [0, ...[1, 2, 3]].length);\n"
-  "out.push('destruct: ' + (() => { const {a, b} = {a: 1, b: 2}; return a + b; })());\n"
-  "out.push('class: ' + (() => { class A { constructor() { this.v = 9; } get x() { return this.v; } } return new A().x; })());\n"
-  "out.push('regex: ' + /a(b+)c/.exec('abbbc')[1]);\n"
-  "out.push('JSON: ' + JSON.parse('{\"k\":42}').k);\n"
-  "out.push('Math: ' + Math.max(1, 5, 3));\n"
-  "out.push('Uint8: ' + new Uint8Array(4).length);\n"
-  "out.push('Map/Set: ' + (new Map([[1, 2]]).get(1)) + '/' + (new Set([1, 1, 2]).size));\n"
-  "out.push('Promise: ' + (typeof Promise));\n"
-  "out.push('Date: ' + (new Date(0) instanceof Date));\n"
-  "out.join(' | ');\n";
-
 int main(void) {
   consoleInit(NULL);
   printf("\x1b[2J\x1b[H");
-  show("========================================");
-  show("  新宿决战 Switch 移植 — 阶段 1 自检");
-  show("========================================");
-  show("");
+  say("==============================\n");
+  say(" 新宿决战 · Switch\n");
+  say("==============================\n\n");
 
-  /* ---- 1. QuickJS 运行时 ---- */
-  JSRuntime *rt = JS_NewRuntime();
-  if (!rt) {
-    show("[FAIL] JS_NewRuntime 返回 NULL");
+  /* 1. 系统字体 */
+  load_system_font();
+
+  /* 2. SDL */
+  if (platform_init_video(SCR_W, SCR_H) != 0) {
+    say("SDL video init failed: %s\n", SDL_GetError());
     goto wait_exit;
   }
-  show("[ OK ] JSRuntime 创建");
+  say("video: %dx%d\n", SCR_W, SCR_H);
 
-  /* 限制内存，Switch 上要留余量给引擎 */
-  JS_SetMemoryLimit(rt, 256 * 1024 * 1024);
-  JS_SetMaxStackSize(rt, 2 * 1024 * 1024);
+  /* 3. QuickJS */
+  JSRuntime *rt = JS_NewRuntime();
+  if (!rt) { say("JS_NewRuntime failed\n"); goto wait_exit; }
+  JS_SetMemoryLimit(rt, 512 * 1024 * 1024);
+  JS_SetMaxStackSize(rt, 4 * 1024 * 1024);
 
   JSContext *ctx = JS_NewContext(rt);
-  if (!ctx) {
-    show("[FAIL] JS_NewContext 返回 NULL");
-    JS_FreeRuntime(rt);
-    goto wait_exit;
+  if (!ctx) { say("JS_NewContext failed\n"); JS_FreeRuntime(rt); goto wait_exit; }
+
+  platform_register(ctx);
+  say("js context ready\n");
+
+  /* 4. 读 game.js */
+  size_t js_len = 0;
+  char *game_js = read_file(GAME_JS, &js_len);
+  if (!game_js) {
+    say("\n找不到 %s\n", GAME_JS);
+    say("把 game.js / huaiyu-story.js 放到 %s/\n", GAME_DIR);
+    goto cleanup_js;
   }
-  show("[ OK ] JSContext 创建");
+  say("game.js: %u bytes\n", (unsigned)js_len);
 
-  install_console(ctx);
-  show("[ OK ] console 绑定");
-
-  /* ---- 2. 语法与内建对象自检 ---- */
-  show("");
-  show("--- 内建能力自检 ---");
+  /* 5. 执行 */
+  say("evaluating...\n");
   {
-    JSValue r = JS_Eval(ctx, kSelfTest, strlen(kSelfTest), "<selftest>",
-                        JS_EVAL_TYPE_GLOBAL);
+    u64 t0 = svcGetSystemTick();
+    JSValue r = JS_Eval(ctx, game_js, js_len, "game.js", JS_EVAL_TYPE_GLOBAL);
+    u64 t1 = svcGetSystemTick();
+    double ms = (double)(t1 - t0) * 1000.0 / (double)armGetSystemTickFreq();
     if (JS_IsException(r)) {
-      JSValue e = JS_GetException(ctx);
-      const char *s = JS_ToCString(ctx, e);
-      printf("[FAIL] 自检脚本异常: %s\n", s ? s : "(null)");
-      if (s) JS_FreeCString(ctx, s);
-      JS_FreeValue(ctx, e);
-      consoleUpdate(NULL);
-    } else {
-      const char *s = JS_ToCString(ctx, r);
-      printf("结果: %s\n", s ? s : "(null)");
-      if (s) JS_FreeCString(ctx, s);
-      consoleUpdate(NULL);
+      dump_exception(ctx, "game.js");
+      JS_FreeValue(ctx, r);
+      free(game_js);
+      goto cleanup_js;
     }
     JS_FreeValue(ctx, r);
+    say("game.js ok in %.0f ms\n", ms);
   }
+  free(game_js);
 
-  /* ---- 3. 大脚本解析压力测试（模拟 game.js 的 2 MB 规模）---- */
-  show("");
-  show("--- 大脚本解析测试 ---");
+  /* 可选：剧情运行时（依赖 game.js 已定义的东西） */
   {
-    const int FN = 400;
-    size_t cap = (size_t)FN * 200 + 64;
-    char *big = (char *)malloc(cap);
-    if (big) {
-      size_t off = 0;
-      off += snprintf(big + off, cap - off, "var acc = 0;\n");
-      for (int i = 0; i < FN && off < cap - 200; i++)
-        off += snprintf(big + off, cap - off,
-                        "function f%d(x){ var a = x*%d; return a+%d; } acc += f%d(1);\n",
-                        i, i % 97 + 1, i, i);
-      off += snprintf(big + off, cap - off, "acc;\n");
-
-      u64 t0 = svcGetSystemTick();
-      JSValue r = JS_Eval(ctx, big, strlen(big), "<big>", JS_EVAL_TYPE_GLOBAL);
-      u64 t1 = svcGetSystemTick();
-      double ms = (double)(t1 - t0) * 1000.0 / (double)armGetSystemTickFreq();
-
-      if (JS_IsException(r)) {
-        JSValue e = JS_GetException(ctx);
-        const char *s = JS_ToCString(ctx, e);
-        printf("[FAIL] %s\n", s ? s : "(null)");
-        if (s) JS_FreeCString(ctx, s);
-        JS_FreeValue(ctx, e);
-      } else {
-        const char *s = JS_ToCString(ctx, r);
-        printf("[ OK ] %d 个函数, %zu 字节, %.1f ms, acc=%s\n",
-               FN, strlen(big), ms, s ? s : "?");
-        if (s) JS_FreeCString(ctx, s);
-      }
-      consoleUpdate(NULL);
+    size_t sl = 0;
+    char *story = read_file(STORY_JS, &sl);
+    if (story) {
+      say("story.js: %u bytes\n", (unsigned)sl);
+      JSValue r = JS_Eval(ctx, story, sl, "huaiyu-story.js", JS_EVAL_TYPE_GLOBAL);
+      if (JS_IsException(r)) dump_exception(ctx, "story.js");
       JS_FreeValue(ctx, r);
-      free(big);
-    } else {
-      show("[FAIL] malloc");
+      free(story);
     }
   }
 
-  /* ---- 4. 堆用量 ---- */
-  show("");
-  {
-    JSMemoryUsage mu;
-    JS_ComputeMemoryUsage(rt, &mu);
-    printf("内存: malloc_size=%.1f MB  malloc_count=%lld  obj_count=%lld\n",
-           (double)mu.malloc_size / (1024.0 * 1024.0),
-           (long long)mu.malloc_count, (long long)mu.obj_count);
-    consoleUpdate(NULL);
-  }
+  say("\n进入主循环，按 + 退出\n");
 
-  JS_FreeContext(ctx);
-  JS_FreeRuntime(rt);
-  show("");
-  show("=== 阶段 1 通过：QuickJS 可用 ===");
-
-wait_exit:
-  show("");
-  show("按 + 退出");
+  /* 6. 主循环 */
   padConfigureInput(1, HidNpadStyleSet_NpadStandard);
   PadState pad;
   padInitializeDefault(&pad);
+
   while (appletMainLoop()) {
     padUpdate(&pad);
     if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
+
+    /* 定时器驱动交给 JS 自己的 rAF */
+    platform_run_timers(ctx);
+    platform_present_if_needed();
+
+    /* 处理 SDL 事件队列，避免窗口无响应 */
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+      if (ev.type == SDL_QUIT) goto done;
+    }
+
+    SDL_Delay(1);
+  }
+
+done:
+  JS_FreeContext(ctx);
+  JS_FreeRuntime(rt);
+  platform_shutdown_video();
+  consoleExit(NULL);
+  return 0;
+
+cleanup_js:
+  JS_FreeContext(ctx);
+  JS_FreeRuntime(rt);
+  platform_shutdown_video();
+
+wait_exit:
+  say("\n按 + 退出\n");
+  padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+  PadState p2;
+  padInitializeDefault(&p2);
+  while (appletMainLoop()) {
+    padUpdate(&p2);
+    if (padGetButtonsDown(&p2) & HidNpadButton_Plus) break;
     consoleUpdate(NULL);
   }
   consoleExit(NULL);
-  return 0;
+  return 1;
 }
