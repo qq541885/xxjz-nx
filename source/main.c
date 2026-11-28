@@ -157,7 +157,7 @@ int main(void) {
       u64 t0 = svcGetSystemTick();
       JSValue r = JS_Eval(ctx, big, strlen(big), "<big>", JS_EVAL_TYPE_GLOBAL);
       u64 t1 = svcGetSystemTick();
-      double ms = (double)(t1 - t0) / (double)(SYSCLOCK_ARM_A57_HZ / 1000);
+      double ms = (double)(t1 - t0) * 1000.0 / (double)armGetSystemTickFreq();
 
       if (JS_IsException(r)) {
         JSValue e = JS_GetException(ctx);
