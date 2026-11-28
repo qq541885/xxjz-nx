@@ -43,20 +43,36 @@ jobs:
           mkdir -p qjs && tar -xJf qjs.tar.xz -C qjs --strip-components=1
           ls qjs/*.c | head
 
+      - name: Patch QuickJS for newlib
+        run: |
+          set -euo pipefail
+          cd qjs
+          # newlib's struct tm has no tm_gmtoff (that is a BSD/GNU extension).
+          # The game never needs a real timezone offset, so fold it to 0.
+          grep -n 'tm_gmtoff' quickjs.c || true
+          sed -i -E 's/([A-Za-z_][A-Za-z0-9_]*)\.tm_gmtoff/0/g' quickjs.c
+          echo '--- after patch ---'
+          grep -n 'tm_gmtoff\|getTimezoneOffset' quickjs.c | head || true
+          # newlib also spells locatime/localtime_r differently in a couple of
+          # places; report anything else that looks GNU-only before compiling.
+          grep -nE 'tm_zone|strdupa|alloca' quickjs.c | head || true
+
       - name: Check QuickJS compiles for aarch64-none-elf
         run: |
           set -euo pipefail
           cd qjs
-          # Only the engine objects are needed; the qjs CLI (qjs.c) pulls in
-          # readline and libc pieces that do not exist on Horizon.
-          CFLAGS="-O2 -D_GNU_SOURCE -DCONFIG_VERSION=\"2024-01-13\" -DCONFIG_BIGNUM \
-                  -DCONFIG_ATOMICS=0 -fno-strict-aliasing -Wno-all -Wno-error"
-          for f in quickjs libregexp libunicode cutils; do
+          # Engine objects only: qjs.c (CLI) needs readline, qjsc.c is a
+          # build-time tool, and quickjs-libc.c expects a real filesystem
+          # module set we replace with our own bindings.
+          # libbf.c is mandatory when CONFIG_BIGNUM is on (BigInt/BigFloat).
+          CFLAGS="-O2 -D_GNU_SOURCE -DCONFIG_VERSION=\"2024-01-13\" \
+                  -DCONFIG_BIGNUM -fno-strict-aliasing -Wno-error"
+          for f in quickjs libregexp libunicode libbf cutils; do
             echo "--- $f.c ---"
-            aarch64-none-elf-gcc $CFLAGS -c $f.c -o $f.o 2>&1 | tail -25 || {
+            aarch64-none-elf-gcc $CFLAGS -c $f.c -o $f.o 2>&1 | tail -30 || {
               echo "::error::quickjs $f.c failed"; exit 1; }
           done
-          aarch64-none-elf-ar rcs libquickjs.a quickjs.o libregexp.o libunicode.o cutils.o
+          aarch64-none-elf-ar rcs libquickjs.a quickjs.o libregexp.o libunicode.o libbf.o cutils.o
           ls -la libquickjs.a
 
       - name: Build
