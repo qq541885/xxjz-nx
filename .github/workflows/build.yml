@@ -66,7 +66,7 @@ jobs:
           cd qjs
           COMPAT="-include $GITHUB_WORKSPACE/quickjs_compat.h"
           DEFS='-D_GNU_SOURCE -DCONFIG_VERSION="2024-01-13" -DCONFIG_BIGNUM'
-          FLAGS='-O2 -fno-strict-aliasing -Wno-error -Dmalloc_usable_size(p)=0'
+          FLAGS='-O2 -fPIE -fno-strict-aliasing -Wno-error -Dmalloc_usable_size(p)=0'
           for f in quickjs libregexp libunicode libbf cutils; do
             echo "===== $f.c ====="
             aarch64-none-elf-gcc $FLAGS $DEFS $COMPAT -c "$f.c" -o "$f.o"
