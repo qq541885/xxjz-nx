@@ -27,83 +27,54 @@ jobs:
           set -uo pipefail
           PM="$(command -v pacman || command -v dkp-pacman || true)"
           if [ -z "$PM" ]; then echo "::error::pacman not found"; exit 1; fi
-          "$PM" -Sy --noconfirm --needed 2>&1 | tail -3 || echo "::warning::sync failed, using image contents"
+          "$PM" -Sy --noconfirm --needed 2>&1 | tail -3 || echo "::warning::sync failed"
           for pkg in switch-sdl2 switch-libpng switch-freetype switch-zlib \
-                     switch-mesa switch-glad switch-libdrm_nouveau; do
+                     switch-mesa switch-glad switch-libdrm_nouveau \
+                     switch-curl switch-mbedtls; do
             if "$PM" -Q "$pkg" >/dev/null 2>&1; then echo "have $pkg"
             else "$PM" -S --noconfirm --needed "$pkg" 2>&1 | tail -2 || echo "::warning::install failed: $pkg"; fi
           done
           aarch64-none-elf-gcc --version | head -1
+          echo "--- curl / mbedtls present? ---"
+          for lib in libcurl.a libmbedtls.a libmbedx509.a libmbedcrypto.a libSDL2.a libEGL.a; do
+            f=$(find "$DEVKITPRO" -name "$lib" 2>/dev/null | head -1)
+            if [ -n "$f" ]; then echo "OK   $lib"; else echo "MISS $lib"; fi
+          done
 
       - name: Fetch QuickJS
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 --max-time 120 -o qjs.tar.xz \
+          curl -fsSL --retry 3 --max-time 180 -o qjs.tar.xz \
             https://bellard.org/quickjs/quickjs-2024-01-13.tar.xz
           mkdir -p qjs && tar -xJf qjs.tar.xz -C qjs --strip-components=1
-          ls qjs/*.c | head
+          echo "--- sources ---"
+          ls qjs/*.c | head -20
 
       - name: Patch QuickJS for newlib
         run: |
           set -euo pipefail
           cd qjs
-          # newlib's struct tm has no tm_gmtoff (that is a BSD/GNU extension).
-          # The game never needs a real timezone offset, so fold it to 0.
-          grep -n 'tm_gmtoff' quickjs.c || true
+          echo "--- tm_gmtoff before ---"
+          grep -n 'tm_gmtoff' quickjs.c || echo "none"
           sed -i -E 's/([A-Za-z_][A-Za-z0-9_]*)\.tm_gmtoff/0/g' quickjs.c
-          echo '--- after patch ---'
-          grep -n 'tm_gmtoff\|getTimezoneOffset' quickjs.c | head || true
-          # newlib also spells locatime/localtime_r differently in a couple of
-          # places; report anything else that looks GNU-only before compiling.
-          grep -nE 'tm_zone|strdupa|alloca' quickjs.c | head || true
+          echo "--- tm_gmtoff after ---"
+          grep -n 'tm_gmtoff' quickjs.c || echo "none"
 
-      - name: Check QuickJS compiles for aarch64-none-elf
+      - name: Build QuickJS for aarch64-none-elf
         run: |
           set -euo pipefail
           cd qjs
-          # Engine objects only: qjs.c (CLI) needs readline, qjsc.c is a
-          # build-time tool, and quickjs-libc.c expects a real filesystem
-          # module set we replace with our own bindings.
-          # libbf.c is mandatory when CONFIG_BIGNUM is on (BigInt/BigFloat).
-          # malloc_usable_size / posix_memalign are glibc-only. QuickJS only
-          # uses the former for its memory report and the latter for aligned
-          # typed arrays, so folding both to a safe shim is enough.
-          CFLAGS="-O2 -D_GNU_SOURCE -DCONFIG_VERSION=\"2024-01-13\" \
-                  -DCONFIG_BIGNUM -fno-strict-aliasing -Wno-error \
-                  -Dmalloc_usable_size(p)=0 \
-                  -Dposix_memalign(r,a,s)=js_nx_posix_memalign(r,a,s)"
-          cat > nx_compat.h <<'EOF'
-#ifndef NX_COMPAT_H
-#define NX_COMPAT_H
-#include <stdlib.h>
-#include <stddef.h>
-#include <stdint.h>
-/* newlib has no posix_memalign; emulate it with aligned over-allocation. */
-static inline int js_nx_posix_memalign(void **out, size_t align, size_t size)
-{
-  if (!out) return 22;                 /* EINVAL */
-  if (align < sizeof(void *)) align = sizeof(void *);
-  if ((align & (align - 1)) != 0) return 22;
-  size_t total = size + align + sizeof(void *);
-  void *raw = malloc(total);
-  if (!raw) return 12;                 /* ENOMEM */
-  uintptr_t p = (uintptr_t)raw + sizeof(void *);
-  uintptr_t a = (p + align - 1) & ~(uintptr_t)(align - 1);
-  ((void **)a)[-1] = raw;
-  *out = (void *)a;
-  return 0;
-}
-#endif
-EOF
+          COMPAT="-include $GITHUB_WORKSPACE/quickjs_compat.h"
+          DEFS='-D_GNU_SOURCE -DCONFIG_VERSION="2024-01-13" -DCONFIG_BIGNUM'
+          FLAGS='-O2 -fno-strict-aliasing -Wno-error -Dmalloc_usable_size(p)=0'
           for f in quickjs libregexp libunicode libbf cutils; do
-            echo "--- $f.c ---"
-            aarch64-none-elf-gcc $CFLAGS -include nx_compat.h -c $f.c -o $f.o 2>&1 | tail -30 || {
-              echo "::error::quickjs $f.c failed"; exit 1; }
+            echo "===== $f.c ====="
+            aarch64-none-elf-gcc $FLAGS $DEFS $COMPAT -c "$f.c" -o "$f.o"
           done
           aarch64-none-elf-ar rcs libquickjs.a quickjs.o libregexp.o libunicode.o libbf.o cutils.o
           ls -la libquickjs.a
 
-      - name: Build
+      - name: Build xxjz
         run: |
           set -euo pipefail
           export QUICKJS_DIR="$PWD/qjs"
