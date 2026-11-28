@@ -1,0 +1,85 @@
+name: build-xxjz
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+      options: --user root
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEVKITPRO: /opt/devkitpro
+      DEVKITA64: /opt/devkitpro/devkitA64
+      PATH: /opt/devkitpro/devkitA64/bin:/opt/devkitpro/tools/bin:/opt/devkitpro/pacman/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install portlibs
+        run: |
+          set -uo pipefail
+          PM="$(command -v pacman || command -v dkp-pacman || true)"
+          if [ -z "$PM" ]; then echo "::error::pacman not found"; exit 1; fi
+          "$PM" -Sy --noconfirm --needed 2>&1 | tail -3 || echo "::warning::sync failed, using image contents"
+          for pkg in switch-sdl2 switch-libpng switch-freetype switch-zlib \
+                     switch-mesa switch-glad switch-libdrm_nouveau; do
+            if "$PM" -Q "$pkg" >/dev/null 2>&1; then echo "have $pkg"
+            else "$PM" -S --noconfirm --needed "$pkg" 2>&1 | tail -2 || echo "::warning::install failed: $pkg"; fi
+          done
+          aarch64-none-elf-gcc --version | head -1
+
+      - name: Fetch QuickJS
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --max-time 120 -o qjs.tar.xz \
+            https://bellard.org/quickjs/quickjs-2024-01-13.tar.xz
+          mkdir -p qjs && tar -xJf qjs.tar.xz -C qjs --strip-components=1
+          ls qjs/*.c | head
+
+      - name: Check QuickJS compiles for aarch64-none-elf
+        run: |
+          set -euo pipefail
+          cd qjs
+          # Only the engine objects are needed; the qjs CLI (qjs.c) pulls in
+          # readline and libc pieces that do not exist on Horizon.
+          CFLAGS="-O2 -D_GNU_SOURCE -DCONFIG_VERSION=\"2024-01-13\" -DCONFIG_BIGNUM \
+                  -DCONFIG_ATOMICS=0 -fno-strict-aliasing -Wno-all -Wno-error"
+          for f in quickjs libregexp libunicode cutils; do
+            echo "--- $f.c ---"
+            aarch64-none-elf-gcc $CFLAGS -c $f.c -o $f.o 2>&1 | tail -25 || {
+              echo "::error::quickjs $f.c failed"; exit 1; }
+          done
+          aarch64-none-elf-ar rcs libquickjs.a quickjs.o libregexp.o libunicode.o cutils.o
+          ls -la libquickjs.a
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          export QUICKJS_DIR="$PWD/qjs"
+          make -j"$(nproc)" 2>&1 | tee build.log
+          ls -la *.nro *.elf 2>/dev/null || true
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Upload NRO
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xxjz-nro
+          path: |
+            xxjz.nro
+            xxjz.elf
+          if-no-files-found: error
